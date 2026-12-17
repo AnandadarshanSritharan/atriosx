@@ -2,6 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { useQueryClient, useMutation } from '@tanstack/react-query';
 import { bookingsApi } from '@/api/bookings';
 import { TimePicker12 } from '@/components/shared/TimePicker12';
+import { getEffectiveHourlyRate, calcMinutesBetween, isBookingInProgressNow } from '@/utils/bookingPricing';
 import { CheckCircle, Clock, Layers, Trash2, X, Info } from 'lucide-react';
 import { format } from 'date-fns';
 
@@ -11,27 +12,6 @@ interface BulkCheckoutModalProps {
   selectedBookings: any[];
   onRemoveBooking: (id: string) => void;
   onSuccess: (summary: any) => void;
-}
-
-function getEffectiveHourlyRate(booking: any): number {
-  if (booking?.rateSnapshot && booking.rateSnapshot > 0) return Number(booking.rateSnapshot);
-  if (booking?.facility?.hourlyRate && booking.facility.hourlyRate > 0) return Number(booking.facility.hourlyRate);
-  const originalDur = Number(booking?.durationMinutes ?? booking?.duration ?? 60);
-  const currentTot = Number(booking?.totalAmount ?? booking?.total ?? 0);
-  if (originalDur > 0 && currentTot > 0) {
-    return (currentTot / originalDur) * 60;
-  }
-  return 600;
-}
-
-function calcMinutesBetween(startTime: string, endTime: string, fallbackDuration: number): number {
-  if (!startTime || !endTime) return fallbackDuration;
-  const [sH, sM] = startTime.split(':').map(Number);
-  const [eH, eM] = endTime.split(':').map(Number);
-  const startMins = (sH || 0) * 60 + (sM || 0);
-  let endMins = (eH || 0) * 60 + (eM || 0);
-  if (endMins < startMins) endMins += 24 * 60;
-  return Math.max(0, endMins - startMins);
 }
 
 export function BulkCheckoutModal({
@@ -48,16 +28,6 @@ export function BulkCheckoutModal({
   const [paymentMethod, setPaymentMethod] = useState<'cash' | 'card' | 'transfer'>('cash');
   const [errorMsg, setErrorMsg] = useState('');
 
-  // Reset per-open state
-  useEffect(() => {
-    if (isOpen) {
-      setEndNowMap({});
-      setEndTimeMap({});
-      setCustomPriceMap({});
-      setErrorMsg('');
-    }
-  }, [isOpen]);
-
   // Deduplicate selected bookings by _id so no tile can ever appear or sum twice
   const uniqueBookings = useMemo(() => {
     const seen = new Set<string>();
@@ -68,6 +38,28 @@ export function BulkCheckoutModal({
       return true;
     });
   }, [selectedBookings]);
+
+  // Initialize per-open state: auto-enable "End Now" for any ongoing booking currently in progress
+  useEffect(() => {
+    if (isOpen) {
+      const now = new Date();
+      const nowStr = format(now, 'HH:mm');
+      const initialEndNow: Record<string, boolean> = {};
+      const initialEndTime: Record<string, string> = {};
+      for (const b of uniqueBookings) {
+        const id = String(b?._id || b?.id || '');
+        if (!id) continue;
+        if (isBookingInProgressNow(b, now)) {
+          initialEndNow[id] = true;
+          initialEndTime[id] = nowStr;
+        }
+      }
+      setEndNowMap(initialEndNow);
+      setEndTimeMap(initialEndTime);
+      setCustomPriceMap({});
+      setErrorMsg('');
+    }
+  }, [isOpen]);
 
   // Compute live line item breakdown
   const lineItems = useMemo(() => {
@@ -423,7 +415,7 @@ export function BulkCheckoutModal({
                             color: isEndNow ? '#90caf9' : '#8b8b8b',
                           }}
                         >
-                          {isEndNow ? '✓ Ended Early (Per-Min)' : 'End Early Now'}
+                          {isEndNow ? '✓ Ending Now (Per-Min)' : 'End Early Now'}
                         </button>
                         {isEndNow && (
                           <TimePicker12

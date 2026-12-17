@@ -10,6 +10,7 @@ import { AdminBookingModal } from './AdminBookingModal';
 import { BookingDetailsModal } from './BookingDetailsModal';
 import { BulkCheckoutModal } from './BulkCheckoutModal';
 import CalendarAlerts from './CalendarAlerts';
+import { getLiveCheckoutEstimate } from '@/utils/bookingPricing';
 import { Zap, Clock, Layers, CheckCircle, X } from 'lucide-react';
 import { format } from 'date-fns';
 
@@ -39,6 +40,7 @@ export default function AdminCalendar({
   const [selectedMap, setSelectedMap] = useState<Record<string, any>>({});
   const [isBulkModalOpen, setIsBulkModalOpen] = useState(false);
   const [bulkNotice, setBulkNotice] = useState<{ type: 'info' | 'success'; text: string } | null>(null);
+  const [bulkTickNow, setBulkTickNow] = useState<Date>(() => new Date());
 
   const bulkMode = bulkModeProp !== undefined ? bulkModeProp : internalBulkMode;
   const setBulkMode = (val: boolean) => {
@@ -50,12 +52,16 @@ export default function AdminCalendar({
     }
   };
 
-  // Clear selection if bulkMode is turned off externally
+  // Clear selection when bulkMode turns off, and refresh live "End Now" estimates every 15s when active
   useEffect(() => {
     if (!bulkMode) {
       setSelectedMap({});
       setIsBulkModalOpen(false);
+      return;
     }
+    setBulkTickNow(new Date());
+    const id = setInterval(() => setBulkTickNow(new Date()), 15000);
+    return () => clearInterval(id);
   }, [bulkMode]);
 
   // Keep selectedMap synced with latest fetched booking data (so edits/totals stay fresh)
@@ -104,10 +110,16 @@ export default function AdminCalendar({
   };
 
   const selectedList = useMemo(() => Object.values(selectedMap), [selectedMap]);
-  const selectedTotal = useMemo(
-    () => selectedList.reduce((sum, b) => sum + Number(b?.totalAmount ?? b?.total ?? 0), 0),
-    [selectedList]
-  );
+  const { selectedTotal, hasEarlyEndEstimate } = useMemo(() => {
+    let total = 0;
+    let early = false;
+    for (const b of selectedList) {
+      const est = getLiveCheckoutEstimate(b, bulkTickNow);
+      total += est.price;
+      if (est.isEarlyEndEstimate) early = true;
+    }
+    return { selectedTotal: total, hasEarlyEndEstimate: early };
+  }, [selectedList, bulkTickNow]);
 
   const resources = facilities?.map(f => ({
     id: f._id,
@@ -116,21 +128,23 @@ export default function AdminCalendar({
   })) || [];
 
   // The backend /calendar endpoint already returns FullCalendar formatted event objects
-  // Inject bulk mode & selection state so FullCalendar re-renders tiles cleanly on toggle
+  // Inject bulk mode, selection state, and live end-now estimate so FullCalendar re-renders tiles cleanly
   const events = useMemo(() => {
     return (bookings || []).map((ev: any) => {
       const bookingObj = ev.extendedProps?.booking || ev;
       const id = String(bookingObj?._id || ev.id || '');
+      const est = bulkMode ? getLiveCheckoutEstimate(bookingObj, bulkTickNow) : null;
       return {
         ...ev,
         extendedProps: {
           ...ev.extendedProps,
           _bulkMode: bulkMode,
           _isSelected: Boolean(selectedMap[id]),
+          _livePrice: est ? est.price : Number(bookingObj?.totalAmount ?? bookingObj?.total ?? 0),
         },
       };
     });
-  }, [bookings, bulkMode, selectedMap]);
+  }, [bookings, bulkMode, selectedMap, bulkTickNow]);
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
@@ -236,7 +250,7 @@ export default function AdminCalendar({
                   fontWeight: 800,
                   color: '#64b5f6',
                 }}>
-                  Overall Total: Rs. {selectedTotal.toLocaleString()}
+                  Overall Total{hasEarlyEndEstimate ? ' (End Now)' : ''}: Rs. {selectedTotal.toLocaleString()}
                 </span>
               )}
             </div>
@@ -406,7 +420,7 @@ export default function AdminCalendar({
             const isBulkMode = Boolean(ext._bulkMode);
             const isSelected = Boolean(ext._isSelected);
             const isBlocked = status === 'cancelled' || status === 'no_show' || status === 'no-show';
-            const price = Number(b?.totalAmount ?? b?.total ?? 0);
+            const price = ext._livePrice !== undefined ? Number(ext._livePrice) : Number(b?.totalAmount ?? b?.total ?? 0);
 
             const now = new Date();
             const nowMs = now.getTime();
