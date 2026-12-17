@@ -292,7 +292,7 @@ export default function AdminCalendar({
                 }}
               >
                 <CheckCircle size={14} />
-                Complete Selected ({selectedList.length})
+                Review &amp; Checkout ({selectedList.length})
               </button>
             </div>
           </div>
