@@ -16,6 +16,10 @@ export const bookingsApi = {
   update: (id: string, data: any) => api.put<ApiResponse<Booking>>(`/bookings/${id}`, data),
   updateStatus: (id: string, status: string, note?: string) =>
     api.patch<ApiResponse<Booking>>(`/bookings/${id}/status`, { status, note }),
+  bulkCheckout: (data: {
+    items: Array<{ bookingId: string; endTime?: string; durationMinutes?: number; total?: number }>;
+    paymentMethod?: string;
+  }) => api.post<ApiResponse<any>>('/bookings/bulk-checkout', data),
   checkIn: (id: string) => api.patch<ApiResponse<Booking>>(`/bookings/${id}/checkin`, {}),
   getCalendar: (params: { start: string; end: string; facilityId?: string }) =>
     api.get<ApiResponse<any[]>>('/bookings/calendar', { params }),

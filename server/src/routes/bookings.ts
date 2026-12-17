@@ -243,6 +243,136 @@ router.post('/', async (req: any, res) => {
   }
 });
 
+// Admin: Bulk checkout multiple selected bookings at once
+// Already-completed bookings are included in the bill summary but never modified/double-counted in revenue
+router.post('/bulk-checkout', authenticate, authorize('superadmin', 'manager', 'admin'), async (req: any, res) => {
+  try {
+    const rawItems: Array<{
+      bookingId?: string;
+      id?: string;
+      endTime?: string;
+      durationMinutes?: number;
+      total?: number;
+    }> = Array.isArray(req.body?.items) ? req.body.items : [];
+    const paymentMethod = req.body?.paymentMethod;
+
+    // Deduplicate by bookingId so the same booking can never be processed or counted twice
+    const itemMap = new Map<string, typeof rawItems[number]>();
+    for (const item of rawItems) {
+      const id = String(item?.bookingId || item?.id || '').trim();
+      if (id && !itemMap.has(id)) {
+        itemMap.set(id, item);
+      }
+    }
+
+    if (itemMap.size === 0) {
+      return res.status(400).json({ success: false, message: 'No bookings selected for bulk checkout' });
+    }
+
+    const ids = Array.from(itemMap.keys());
+    const bookings = await Booking.find({ _id: { $in: ids }, archived: false });
+    if (bookings.length === 0) {
+      return res.status(404).json({ success: false, message: 'Selected bookings not found' });
+    }
+
+    let completedNowCount = 0;
+    let alreadyCompletedCount = 0;
+    let newlyCompletedTotal = 0;
+    let alreadyCompletedTotal = 0;
+    const processedBookings: any[] = [];
+
+    for (const booking of bookings) {
+      const idStr = booking._id.toString();
+      const item = itemMap.get(idStr);
+
+      // Skip cancelled or no-show bookings
+      if (booking.status === 'cancelled' || (booking.status as string) === 'no_show' || (booking.status as string) === 'no-show') {
+        continue;
+      }
+
+      if (booking.status === 'completed') {
+        // Already completed: keep its original total/duration untouched so revenue is NEVER double-counted
+        alreadyCompletedCount += 1;
+        alreadyCompletedTotal += Number(booking.total || 0);
+
+        if (booking.paymentStatus !== 'paid') {
+          booking.paymentStatus = 'paid';
+          if (paymentMethod) booking.paymentMethod = paymentMethod;
+          booking.updatedBy = req.user._id;
+          booking.auditTrail.push({
+            action: 'bulk_checkout_verified',
+            by: req.user._id,
+            at: new Date(),
+            note: 'Included in bulk checkout bill (already completed — not added twice)',
+          });
+          await booking.save();
+        }
+        processedBookings.push(booking);
+        continue;
+      }
+
+      // Pending or ongoing ('confirmed') booking -> complete it now
+      if (item?.endTime) {
+        booking.endTime = normalizeTime(item.endTime);
+      }
+      if (item?.durationMinutes !== undefined && !isNaN(Number(item.durationMinutes))) {
+        booking.durationMinutes = Math.max(0, Number(item.durationMinutes));
+      }
+      if (item?.total !== undefined && !isNaN(Number(item.total))) {
+        const finalTotal = Math.max(0, Number(item.total));
+        booking.total = finalTotal;
+        booking.subtotal = finalTotal + Number(booking.discount || 0);
+      }
+
+      booking.status = 'completed';
+      booking.paymentStatus = 'paid';
+      if (paymentMethod) booking.paymentMethod = paymentMethod;
+      booking.updatedBy = req.user._id;
+      booking.auditTrail.push({
+        action: 'bulk_checkout_completed',
+        by: req.user._id,
+        at: new Date(),
+        note: item?.endTime
+          ? `Completed via bulk checkout (ended at ${booking.endTime}, ${booking.durationMinutes}m, Rs. ${booking.total})`
+          : `Completed via bulk checkout (Rs. ${booking.total})`,
+      });
+
+      await booking.save();
+      completedNowCount += 1;
+      newlyCompletedTotal += Number(booking.total || 0);
+      processedBookings.push(booking);
+    }
+
+    const overallBillTotal = newlyCompletedTotal + alreadyCompletedTotal;
+
+    await createAuditLog({
+      user: req.user,
+      action: 'BULK_CHECKOUT',
+      entity: 'Booking',
+      entityId: ids.join(','),
+      description: `Bulk checkout completed ${completedNowCount} booking(s) + included ${alreadyCompletedCount} already-completed booking(s). Overall bill: Rs. ${overallBillTotal}`,
+      ip: req.ip,
+    });
+
+    res.json({
+      success: true,
+      data: {
+        bookings: processedBookings,
+        summary: {
+          selectedCount: processedBookings.length,
+          completedNowCount,
+          alreadyCompletedCount,
+          newlyCompletedTotal,
+          alreadyCompletedTotal,
+          overallBillTotal,
+        },
+      },
+    });
+  } catch (err: any) {
+    res.status(400).json({ success: false, message: err.message || 'Bulk checkout failed' });
+  }
+});
+
 // Admin: get latest booking for notification polling
 router.get('/latest', authenticate, async (req, res) => {
   try {
